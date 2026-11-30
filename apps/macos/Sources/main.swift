@@ -351,6 +351,7 @@ if CommandLine.arguments.dropFirst() == ["--pinned-projects"] {
     exit(0)
 }
 
+ProjectCommandTools.prepare()
 let application = NSApplication.shared
 let bridgeOnly = CommandLine.arguments.contains("--mcp-bridge")
 let delegate = AppDelegate(bridgeOnly: bridgeOnly)
