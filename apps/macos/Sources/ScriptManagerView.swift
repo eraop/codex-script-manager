@@ -4,8 +4,17 @@ import SwiftUI
 struct ScriptManagerView: View {
     @ObservedObject var manager: ScriptManager
     let chooseFolder: () -> Void
+    @State private var projectQuery = ""
 
     private var language: ScriptManagerLanguage { manager.language }
+
+    private var filteredProjects: [ManagedProject] {
+        let query = projectQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return manager.projects }
+        return manager.projects.filter {
+            $0.name.localizedStandardContains(query) || $0.directory.path.localizedStandardContains(query)
+        }
+    }
 
     var body: some View {
         HSplitView {
@@ -40,7 +49,8 @@ struct ScriptManagerView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let projects = filteredProjects
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(language.text("Projects", "项目")).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
@@ -51,9 +61,20 @@ struct ScriptManagerView: View {
             }
             .padding(.horizontal, 15)
 
+            ManagerSearchField(placeholder: language.text("Find a project", "搜索项目"),
+                               clearLabel: language.text("Clear project search", "清空项目搜索"), text: $projectQuery)
+                .padding(.horizontal, 15)
+
             ScrollView {
                 LazyVStack(spacing: 3) {
-                    ForEach(manager.projects) { project in
+                    if projects.isEmpty && !manager.projects.isEmpty {
+                        Text(language.text("No matching projects.", "没有符合条件的项目。"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                    }
+                    ForEach(projects) { project in
                         Button { manager.selectProject(project.id) } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "folder")
@@ -83,6 +104,45 @@ struct ScriptManagerView: View {
         }
         .padding(.top, 15)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+}
+
+private struct ManagerSearchField: View {
+    let placeholder: String
+    let clearLabel: String
+    @Binding var text: String
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .focused($isFocused)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    isFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(clearLabel)
+                .accessibilityLabel(clearLabel)
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(isFocused ? Color.accentColor : Color(nsColor: .separatorColor))
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -119,6 +179,17 @@ private struct ProjectView: View {
     @State private var externalGroupExpanded = true
     @State private var confirmingExternalStop = false
     @State private var externalStopTarget: ExternalProcessService.Item?
+    @State private var packageFilter: PackageKey?
+
+    private struct PackageKey: Hashable {
+        let root: String
+        let path: String
+    }
+
+    private struct PackageOption: Identifiable {
+        let id: PackageKey
+        let label: String
+    }
 
     private var language: ScriptManagerLanguage { manager.language }
 
@@ -132,23 +203,46 @@ private struct ProjectView: View {
         query.isEmpty || values.contains { $0.localizedStandardContains(query) }
     }
 
-    private func visibleTasks(in root: ProjectRoot) -> [ScriptTask] {
+    private var packageOptions: [PackageOption] {
+        let roots = project.displayedRoots
+        var options: [PackageKey: String] = [:]
+
+        func add(_ path: String, name: String?, in root: ProjectRoot) {
+            let key = PackageKey(root: root.id, path: path)
+            guard options[key] == nil else { return }
+            let folder = name ?? (path.isEmpty ? language.text("Root", "根目录") : (path as NSString).lastPathComponent)
+            let label = path.isEmpty || folder == path ? folder : "\(folder) · \(path)"
+            options[key] = roots.count > 1 ? "\(root.name) / \(label)" : label
+        }
+
+        for root in roots {
+            for task in project.tasks where task.rootPath == root.id {
+                add(task.packagePath, name: task.displayedPackageName, in: root)
+            }
+            for candidate in project.discoveries[root.id]?.candidates ?? [] {
+                add(candidate.cwd, name: nil, in: root)
+            }
+        }
+        return options.map { PackageOption(id: $0.key, label: $0.value) }.sorted { lhs, rhs in
+            let comparison = lhs.label.localizedStandardCompare(rhs.label)
+            if comparison != .orderedSame { return comparison == .orderedAscending }
+            return (lhs.id.root, lhs.id.path) < (rhs.id.root, rhs.id.path)
+        }
+    }
+
+    private func visibleTasks(in root: ProjectRoot, package: PackageKey?) -> [ScriptTask] {
         project.tasks.filter { task in
             task.rootPath == root.id && (!manager.activeOnly || manager.isRunning(task, in: project.id))
-                && matches(root.id, root.name, task.name, task.command, task.detail)
+                && (package == nil || package == PackageKey(root: root.id, path: task.packagePath))
+                && matches(root.id, root.name, task.name, task.command, task.detail, task.packagePath, task.displayedPackageName ?? "")
         }
     }
 
-    private func visibleCandidates(in root: ProjectRoot) -> [ProjectCommandTools.Candidate] {
+    private func visibleCandidates(in root: ProjectRoot, package: PackageKey?) -> [ProjectCommandTools.Candidate] {
         guard !manager.activeOnly else { return [] }
         return (project.discoveries[root.id]?.candidates ?? []).filter {
-            matches(root.id, root.name, $0.name, $0.command, $0.cwd, $0.detail)
-        }
-    }
-
-    private var visibleRoots: [ProjectRoot] {
-        project.displayedRoots.filter {
-            (!manager.activeOnly && query.isEmpty) || !visibleTasks(in: $0).isEmpty || !visibleCandidates(in: $0).isEmpty
+            (package == nil || package == PackageKey(root: root.id, path: $0.cwd))
+                && matches(root.id, root.name, $0.name, $0.command, $0.cwd, $0.detail)
         }
     }
 
@@ -227,25 +321,55 @@ private struct ProjectView: View {
     }
 
     private var tasks: some View {
-        let processes = visibleExternalProcesses
+        let options = packageOptions
+        let package = options.first { $0.id == packageFilter }?.id
+        let processes = package == nil ? visibleExternalProcesses : []
+        let grouped = project.displayedRoots.count > 1 || !processes.isEmpty || externalError != nil
+        let filtering = manager.activeOnly || !query.isEmpty || package != nil
+        let roots = project.displayedRoots.map { root in
+            (root: root, tasks: visibleTasks(in: root, package: package), candidates: visibleCandidates(in: root, package: package))
+        }.filter { !filtering || !$0.tasks.isEmpty || !$0.candidates.isEmpty }
+
         return VStack(spacing: 0) {
             HStack(spacing: 7) {
-                Text(language.text("Scripts", "脚本")).font(.subheadline.weight(.semibold))
-                Text(project.tasks.count.formatted())
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Toggle(language.text("Active", "运行中"), isOn: $manager.activeOnly)
-                    .toggleStyle(.button)
-                    .controlSize(.small)
-                TextField(language.text("Filter scripts", "筛选脚本"), text: $manager.searchQuery)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 170)
+                ManagerSearchField(placeholder: language.text("Search scripts", "搜索脚本"),
+                                   clearLabel: language.text("Clear script search", "清空脚本搜索"), text: $manager.searchQuery)
+                Picker(language.text("Package", "包"), selection: $packageFilter) {
+                    Text(language.text("All packages", "全部包")).tag(PackageKey?.none)
+                    ForEach(options) { Text($0.label).tag(Optional($0.id)) }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 130)
+                .disabled(options.isEmpty)
+                Picker(language.text("Filter scripts by status", "按状态筛选脚本"), selection: $manager.activeOnly) {
+                    Text(language.text("All", "全部")).tag(false)
+                    Text(language.text("Active", "运行中")).tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .fixedSize()
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 9)
+            .onChange(of: options.map(\.id)) { keys in
+                if let packageFilter, !keys.contains(packageFilter) { self.packageFilter = nil }
+            }
 
-            if visibleRoots.isEmpty, processes.isEmpty, externalError == nil {
+            ScriptColumns { EmptyView() } name: {
+                Text(language.text("Script", "脚本"))
+            } command: {
+                Text(language.text("Command", "命令"))
+            } status: {
+                Text(language.text("Status", "状态"))
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 5)
+
+            if roots.isEmpty, processes.isEmpty, externalError == nil {
                 emptyTasks
             } else {
                 ScrollView {
@@ -253,22 +377,15 @@ private struct ProjectView: View {
                         if !processes.isEmpty || externalError != nil {
                             externalProcesses(processes)
                         }
-                        ForEach(visibleRoots) { root in
-                            if project.displayedRoots.count > 1 {
-                                DisclosureGroup(isExpanded: expandedBinding(for: root)) {
-                                    rootContents(root)
-                                } label: {
-                                    HStack(spacing: 7) {
-                                        Text(root.name).font(.callout.weight(.semibold))
-                                        Text(root.id).font(.caption).foregroundStyle(.secondary)
-                                            .lineLimit(1).truncationMode(.middle)
-                                    }
-                                    .help(root.id)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                            } else {
-                                rootContents(root)
+                        ForEach(roots, id: \.root.id) { section in
+                            let root = section.root
+                            let expanded = expandedBinding(for: root)
+                            if grouped {
+                                groupHeading(root.name, path: root.id, count: section.tasks.count + section.candidates.count,
+                                             expanded: expanded)
+                            }
+                            if !grouped || expanded.wrappedValue {
+                                rootContents(root, rows: section.tasks, candidates: section.candidates)
                             }
                         }
                     }
@@ -287,10 +404,8 @@ private struct ProjectView: View {
         )
     }
 
-    private func rootContents(_ root: ProjectRoot) -> some View {
+    private func rootContents(_ root: ProjectRoot, rows: [ScriptTask], candidates: [ProjectCommandTools.Candidate]) -> some View {
         let discovery = project.discoveries[root.id]
-        let rows = visibleTasks(in: root)
-        let candidates = visibleCandidates(in: root)
         return VStack(alignment: .leading, spacing: 3) {
             if !root.isAvailable {
                 notice(language.text("Project folder unavailable", "项目目录不可用"), icon: "exclamationmark.triangle")
@@ -304,7 +419,8 @@ private struct ProjectView: View {
             ForEach(rows) { task in
                 let run = manager.run(for: task, in: project)
                 TaskRow(task: task, language: language, run: run,
-                        selected: external.selectedID == nil && task.id == selectedTask?.id) {
+                        selected: external.selectedID == nil && task.id == selectedTask?.id,
+                        canStart: root.isAvailable && !task.isRetiredCommand) {
                     external.select(nil)
                     manager.selectTask(task.id, in: project)
                 } start: {
@@ -315,10 +431,6 @@ private struct ProjectView: View {
                     manager.selectTask(task.id, in: project)
                     manager.stop(run)
                 }
-            }
-            if !candidates.isEmpty {
-                Text(language.text("Suggested commands", "建议命令"))
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.top, 5)
             }
             ForEach(candidates) { candidate in
                 candidateRow(candidate, in: root)
@@ -331,8 +443,9 @@ private struct ProjectView: View {
     }
 
     private func externalProcesses(_ items: [ExternalProcessService.Item]) -> some View {
-        DisclosureGroup(isExpanded: $externalGroupExpanded) {
-            VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 3) {
+            groupHeading(language.text("External Processes", "外部运行"), count: items.count, expanded: $externalGroupExpanded)
+            if externalGroupExpanded {
                 if let externalError {
                     notice(externalError, icon: "exclamationmark.triangle")
                 }
@@ -341,27 +454,50 @@ private struct ProjectView: View {
                     let requested = external.requestedStopIDs.contains(item.id)
                     let status: TaskStatus = external.pendingStopID == item.id || requested ? .stopping : .running
                     let statusLabel = requested ? language.text("Stop requested", "已请求停止") : status.label(in: language)
-                    ScriptListRow(name: process.name, detail: "PID \(process.pid) · \(process.directory)",
-                                  hint: process.directory, status: statusLabel, statusColor: status.color,
+                    ScriptListRow(name: process.name, detail: "PID \(process.pid)", command: process.directory,
+                                  status: statusLabel, statusColor: status.color,
                                   selected: external.selectedID == item.id) {
                         external.select(item.id)
                     } control: {
-                        ScriptStopButton(name: "\(process.name), PID \(process.pid)", language: language,
-                                         disabled: !process.canStop || external.pendingStopID != nil) {
-                            external.select(item.id)
-                            externalStopTarget = item
-                            confirmingExternalStop = true
+                        if process.canStop {
+                            ScriptActionButton(name: "\(process.name), PID \(process.pid)", title: language.text("Stop", "停止"),
+                                               symbol: "stop.fill", disabled: external.pendingStopID != nil) {
+                                external.select(item.id)
+                                externalStopTarget = item
+                                confirmingExternalStop = true
+                            }
                         }
                     }
                 }
             }
-        } label: {
-            Text(language.text("External Processes", "外部运行"))
-                .font(.callout.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+    }
+
+    private func groupHeading(_ name: String, path: String? = nil, count: Int, expanded: Binding<Bool>) -> some View {
+        Button {
+            expanded.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold)).frame(width: 12)
+                    .accessibilityHidden(true)
+                Text(name).fontWeight(.semibold).lineLimit(1)
+                if let path {
+                    Text(path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 28)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(path ?? name)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityValue(expanded.wrappedValue ? language.text("Expanded", "已展开") : language.text("Collapsed", "已折叠"))
     }
 
     private func notice(_ text: String, icon: String? = nil) -> some View {
@@ -377,28 +513,26 @@ private struct ProjectView: View {
 
     private func candidateRow(_ candidate: ProjectCommandTools.Candidate, in root: ProjectRoot) -> some View {
         let key = ScriptManager.CandidateKey(projectID: project.id, rootPath: root.id, candidateID: candidate.id)
+        let location = candidate.cwd.isEmpty ? "." : candidate.cwd
         let workingDirectory = candidate.cwd.isEmpty ? root.id : root.directory.appendingPathComponent(candidate.cwd).path
-        return HStack(spacing: 8) {
+        return ScriptColumns { EmptyView() } name: {
+            ScriptName(name: candidate.name, detail: candidate.detail)
+        } command: {
             VStack(alignment: .leading, spacing: 3) {
-                Text(candidate.name).font(.callout.weight(.semibold))
-                Text(candidate.command).font(.system(.caption, design: .monospaced)).lineLimit(1)
-                Text(workingDirectory).font(.caption).lineLimit(1).truncationMode(.middle)
+                ScriptCommand(text: candidate.command)
+                Text(language.text("Run from \(location)", "工作目录 \(location)"))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(workingDirectory)
             }
-            .foregroundStyle(.secondary)
-            .help("\(candidate.command)\n\(workingDirectory)")
-            Spacer(minLength: 5)
-            Button {
+        } status: {
+            Button(language.text("Add", "添加")) {
                 manager.saveCandidate(key) { error in
                     if let error { manager.errorMessage = error }
                 }
-            } label: {
-                Label(language.text("Add", "添加"), systemImage: "plus")
             }
             .controlSize(.small)
-            .disabled(manager.savingCandidates.contains(key))
+            .disabled(!root.isAvailable || manager.savingCandidates.contains(key))
             .accessibilityLabel(language.text("Add \(candidate.name)", "添加 \(candidate.name)"))
         }
-        .padding(.horizontal, 8)
         .padding(.vertical, 5)
     }
 
@@ -414,40 +548,56 @@ private struct TaskRow: View {
     let language: ScriptManagerLanguage
     @ObservedObject var run: TaskRun
     let selected: Bool
+    let canStart: Bool
     let select: () -> Void
     let start: () -> Void
     let stop: () -> Void
 
     var body: some View {
-        ScriptListRow(name: task.name, detail: task.detail, hint: task.command, status: run.status.label(in: language),
+        ScriptListRow(name: task.name, detail: task.displayedPackageName.map { "(\($0))" } ?? "", command: task.command,
+                      status: run.status.label(in: language),
                       statusColor: run.status.color, selected: selected, select: select) {
             if run.status.isActive {
-                ScriptStopButton(name: task.name, language: language, disabled: run.status == .stopping, action: stop)
+                ScriptActionButton(name: task.name, title: language.text("Stop", "停止"), symbol: "stop.fill",
+                                   disabled: run.status == .stopping, action: stop)
             } else {
-                Button(action: start) { Label(language.text("Start", "启动"), systemImage: "play.fill") }
-                    .accessibilityLabel(language.text("Start \(task.name)", "启动 \(task.name)"))
+                ScriptActionButton(name: task.name, title: language.text("Run", "运行"), symbol: "play.fill",
+                                   disabled: !canStart, action: start)
             }
         }
     }
 }
 
-private struct ScriptStopButton: View {
+private extension ScriptTask {
+    var displayedPackageName: String? {
+        guard !packagePath.isEmpty else { return nil }
+        return packageName ?? (packagePath as NSString).lastPathComponent
+    }
+}
+
+private struct ScriptActionButton: View {
     let name: String
-    let language: ScriptManagerLanguage
+    let title: String
+    let symbol: String
     let disabled: Bool
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) { Label(language.text("Stop", "停止"), systemImage: "stop.fill") }
-            .disabled(disabled)
-            .accessibilityLabel(language.text("Stop \(name)", "停止 \(name)"))
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).frame(width: 13)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(disabled)
+        .help(title)
+        .accessibilityLabel("\(title) \(name)")
     }
 }
 
 private struct ScriptListRow<Control: View>: View {
     let name: String
     let detail: String
-    let hint: String
+    let command: String
     let status: String
     let statusColor: Color
     let selected: Bool
@@ -455,36 +605,83 @@ private struct ScriptListRow<Control: View>: View {
     @ViewBuilder let control: () -> Control
 
     var body: some View {
-        HStack(spacing: 12) {
+        ScriptColumns(action: control) {
             Button(action: select) {
-                HStack(spacing: 9) {
-                    Image(systemName: "terminal")
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(name).font(.callout.weight(.semibold)).lineLimit(1)
-                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
+                ScriptName(name: name, detail: detail)
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(hint)
+            .help(detail.isEmpty ? name : "\(name) \(detail)")
             .accessibilityAddTraits(selected ? .isSelected : [])
-
-            Text(status)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(statusColor)
-                .fixedSize()
-
-            control()
+        } command: {
+            ScriptCommand(text: command)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: select)
+        } status: {
+            HStack(spacing: 5) {
+                Circle().fill(statusColor).frame(width: 6, height: 6).accessibilityHidden(true)
+                Text(status).font(.caption.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .foregroundStyle(statusColor)
+            .help(status)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: select)
         }
-        .controlSize(.small)
-        .padding(.horizontal, 8)
+        .frame(minHeight: 34)
         .background {
             if selected { RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.12)) }
         }
+    }
+}
+
+private struct ScriptName: View {
+    let name: String
+    let detail: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(name).font(.callout.weight(.semibold)).lineLimit(1).layoutPriority(1)
+            if !detail.isEmpty {
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
+private struct ScriptCommand: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(.caption, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(text)
+    }
+}
+
+private struct ScriptColumns<Action: View, Name: View, Command: View, Status: View>: View {
+    @ViewBuilder let action: () -> Action
+    @ViewBuilder let name: () -> Name
+    @ViewBuilder let command: () -> Command
+    @ViewBuilder let status: () -> Status
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Color.clear.frame(height: 1)
+                action()
+            }
+            .frame(width: 32)
+            name().frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            command().frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            status().frame(width: 88, alignment: .leading)
+        }
+        .padding(.horizontal, 8)
     }
 }
 
