@@ -11,6 +11,8 @@
     </array>
     <key>CFBundleExecutable</key>
     <string>CodexScriptManager</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key>
     <string>local.codex-script-manager</string>
     <key>CFBundleInfoDictionaryVersion</key>
