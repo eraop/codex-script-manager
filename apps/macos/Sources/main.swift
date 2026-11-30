@@ -95,6 +95,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.setActivationPolicy(.regular)
         }
         if window == nil {
+            if let iconFile = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+               let iconURL = Bundle.main.url(forResource: iconFile, withExtension: nil),
+               let icon = NSImage(contentsOf: iconURL) {
+                NSApp.applicationIconImage = icon
+            }
             let view = ScriptManagerView(manager: manager) { [weak self] in self?.openFolder() }
             let panel = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 930, height: 610),

@@ -14,7 +14,7 @@ output_dir="$repo_dir/build"
 marketplace="$output_dir/codex-marketplace"
 app_name='Codex Script Manager.app'
 executable='CodexScriptManager'
-plist="$source_dir/Resources/Info.plist"
+resources="$source_dir/Resources"
 
 if [[ "$(uname -s)" != Darwin ]] || ! swiftc="$(/usr/bin/xcrun --find swiftc 2>/dev/null)"; then
     printf '%s\n' '请在 macOS 上安装 Xcode 或 Command Line Tools 后重新构建。' >&2
@@ -50,8 +50,9 @@ cp "$repo_dir/plugins/marketplace.json" "$staged_marketplace/.agents/plugins/mar
 cp "$plugin_source/plugin.json" "$plugin_source/mcp.json" "$plugin_source"/*.py "$staged_plugin/"
 cp -R "$plugin_source/app" "$plugin_source/assets" "$plugin_source/skills" "$plugin_source/_vendor" "$staged_plugin/"
 
-mkdir -p "$bundle/Contents/MacOS"
-cp "$plist" "$bundle/Contents/Info.plist"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+cp "$resources/Info.plist" "$bundle/Contents/Info.plist"
+cp "$resources/AppIcon.icns" "$bundle/Contents/Resources/"
 /usr/bin/plutil -lint -s "$bundle/Contents/Info.plist"
 
 compile_app() {
