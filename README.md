@@ -77,9 +77,9 @@ The sidebar follows the Codex interface language. The macOS window reads the Cod
 
 ### External processes
 
-On macOS and native Windows, select a project and open **External Processes** to see local processes running from that project's folders. Select a process to follow stdout or stderr redirected to a readable file. macOS also detects writable `.log` files that the process still has open. Script Manager displays up to the latest 64 KiB. Terminal output remains in the original terminal. For example, in a macOS shell or Windows Command Prompt, run `npm run dev >> dev.log 2>&1` to capture output in a file.
+On macOS and native Windows, Script Manager shows detected local processes under **External Processes** in the selected project's script list. Select a process to follow stdout or stderr redirected to a readable file. macOS also detects writable `.log` files that the process still has open. Script Manager displays up to the latest 64 KiB. Terminal output remains in the original terminal. For example, in a macOS shell or Windows Command Prompt, run `npm run dev >> dev.log 2>&1` to capture output in a file.
 
-Use the stop button and confirm the name and PID. Script Manager rechecks the process identity and project. macOS sends `SIGTERM` to request a graceful stop. Windows terminates the selected process immediately after confirmation.
+Use the stop button in the process row and confirm the name and PID. Script Manager rechecks the process identity and project. macOS sends `SIGTERM` to request a graceful stop. Windows terminates the selected process immediately after confirmation.
 
 If the Windows runner is still from an earlier version, let managed scripts finish, restart Windows, and reopen Script Manager to load the update.
 

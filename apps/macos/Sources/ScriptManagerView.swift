@@ -109,10 +109,16 @@ private struct ActiveBadge: View {
     }
 }
 
+@MainActor
 private struct ProjectView: View {
     @ObservedObject var manager: ScriptManager
     let project: ManagedProject
-    @State private var showExternalProcesses = false
+    @StateObject private var external = ExternalProcessList()
+    @State private var windowIsVisible = false
+    @State private var rescanID = UUID()
+    @State private var externalGroupExpanded = true
+    @State private var confirmingExternalStop = false
+    @State private var externalStopTarget: ExternalProcessService.Item?
 
     private var language: ScriptManagerLanguage { manager.language }
 
@@ -146,21 +152,49 @@ private struct ProjectView: View {
         }
     }
 
+    private var visibleExternalProcesses: [ExternalProcessService.Item] {
+        guard project.isAvailable else { return [] }
+        return external.items.filter { matches($0.process.name, String($0.process.pid), $0.process.directory) }
+    }
+
+    private var externalError: String? { project.isAvailable ? external.stopError ?? external.listError : nil }
+
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
             VSplitView {
                 tasks.frame(minHeight: 155, idealHeight: 300, maxHeight: .infinity)
-                if let task = selectedTask {
+                if project.isAvailable, let item = external.selected {
+                    ExternalProcessLogView(processes: external, item: item, language: language)
+                        .frame(minHeight: 150, idealHeight: 215, maxHeight: .infinity)
+                } else if let task = selectedTask {
                     let run = manager.run(for: task, in: project)
                     TaskLogView(task: task, language: language, run: run) { manager.stop(run) }
                         .frame(minHeight: 150, idealHeight: 215, maxHeight: .infinity)
                 }
             }
         }
-        .sheet(isPresented: $showExternalProcesses) {
-            ExternalProcessView(manager: manager, projectID: project.id)
+        .background {
+            WindowVisibilityObserver(isVisible: $windowIsVisible).frame(width: 0, height: 0)
+        }
+        .task(id: windowIsVisible && project.isAvailable ? rescanID : nil) {
+            guard windowIsVisible, project.isAvailable else { return }
+            await external.monitor(manager, projectID: project.id)
+        }
+        .task(id: windowIsVisible && project.isAvailable ? external.logSelection : nil) {
+            if windowIsVisible, project.isAvailable, let selection = external.logSelection {
+                await external.followLog(selection, manager: manager, projectID: project.id)
+            }
+        }
+        .alert(language.text("Stop External Process?", "停止外部进程？"),
+               isPresented: $confirmingExternalStop, presenting: externalStopTarget) { item in
+            Button(language.text("Stop", "停止"), role: .destructive) {
+                Task { await external.stop(item, manager: manager, projectID: project.id) }
+            }
+            Button(language.text("Cancel", "取消"), role: .cancel) {}
+        } message: { item in
+            Text("\(item.process.name) · PID \(item.process.pid)\n\(item.process.directory)")
         }
     }
 
@@ -180,14 +214,9 @@ private struct ProjectView: View {
                 ProgressView().controlSize(.small).accessibilityLabel(language.text("Scanning scripts", "正在扫描脚本"))
             }
             Button {
-                showExternalProcesses = true
-            } label: {
-                Label(language.text("External Processes", "外部运行"), systemImage: "list.bullet.rectangle")
-            }
-            .disabled(!project.isAvailable)
-            Button {
                 manager.synchronizeProjects(force: true)
                 manager.refresh(project.id)
+                rescanID = UUID()
             } label: {
                 Label(language.text("Rescan", "重新扫描"), systemImage: "arrow.clockwise")
             }
@@ -198,7 +227,8 @@ private struct ProjectView: View {
     }
 
     private var tasks: some View {
-        VStack(spacing: 0) {
+        let processes = visibleExternalProcesses
+        return VStack(spacing: 0) {
             HStack(spacing: 7) {
                 Text(language.text("Scripts", "脚本")).font(.subheadline.weight(.semibold))
                 Text(project.tasks.count.formatted())
@@ -215,11 +245,14 @@ private struct ProjectView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 9)
 
-            if visibleRoots.isEmpty {
+            if visibleRoots.isEmpty, processes.isEmpty, externalError == nil {
                 emptyTasks
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 5) {
+                        if !processes.isEmpty || externalError != nil {
+                            externalProcesses(processes)
+                        }
                         ForEach(visibleRoots) { root in
                             if project.displayedRoots.count > 1 {
                                 DisclosureGroup(isExpanded: expandedBinding(for: root)) {
@@ -270,11 +303,15 @@ private struct ProjectView: View {
             }
             ForEach(rows) { task in
                 let run = manager.run(for: task, in: project)
-                TaskRow(task: task, language: language, run: run, selected: task.id == selectedTask?.id) {
+                TaskRow(task: task, language: language, run: run,
+                        selected: external.selectedID == nil && task.id == selectedTask?.id) {
+                    external.select(nil)
                     manager.selectTask(task.id, in: project)
                 } start: {
+                    external.select(nil)
                     manager.start(task, in: project)
                 } stop: {
+                    external.select(nil)
                     manager.selectTask(task.id, in: project)
                     manager.stop(run)
                 }
@@ -291,6 +328,40 @@ private struct ProjectView: View {
                     : language.text("No runnable scripts found", "未发现可运行脚本"))
             }
         }
+    }
+
+    private func externalProcesses(_ items: [ExternalProcessService.Item]) -> some View {
+        DisclosureGroup(isExpanded: $externalGroupExpanded) {
+            VStack(alignment: .leading, spacing: 3) {
+                if let externalError {
+                    notice(externalError, icon: "exclamationmark.triangle")
+                }
+                ForEach(items) { item in
+                    let process = item.process
+                    let requested = external.requestedStopIDs.contains(item.id)
+                    let status: TaskStatus = external.pendingStopID == item.id || requested ? .stopping : .running
+                    let statusLabel = requested ? language.text("Stop requested", "已请求停止") : status.label(in: language)
+                    ScriptListRow(name: process.name, detail: "PID \(process.pid) · \(process.directory)",
+                                  hint: process.directory, status: statusLabel, statusColor: status.color,
+                                  selected: external.selectedID == item.id) {
+                        external.select(item.id)
+                    } control: {
+                        ScriptStopButton(name: "\(process.name), PID \(process.pid)", language: language,
+                                         disabled: !process.canStop || external.pendingStopID != nil) {
+                            external.select(item.id)
+                            externalStopTarget = item
+                            confirmingExternalStop = true
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text(language.text("External Processes", "外部运行"))
+                .font(.callout.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
     }
 
     private func notice(_ text: String, icon: String? = nil) -> some View {
@@ -348,14 +419,50 @@ private struct TaskRow: View {
     let stop: () -> Void
 
     var body: some View {
+        ScriptListRow(name: task.name, detail: task.detail, hint: task.command, status: run.status.label(in: language),
+                      statusColor: run.status.color, selected: selected, select: select) {
+            if run.status.isActive {
+                ScriptStopButton(name: task.name, language: language, disabled: run.status == .stopping, action: stop)
+            } else {
+                Button(action: start) { Label(language.text("Start", "启动"), systemImage: "play.fill") }
+                    .accessibilityLabel(language.text("Start \(task.name)", "启动 \(task.name)"))
+            }
+        }
+    }
+}
+
+private struct ScriptStopButton: View {
+    let name: String
+    let language: ScriptManagerLanguage
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) { Label(language.text("Stop", "停止"), systemImage: "stop.fill") }
+            .disabled(disabled)
+            .accessibilityLabel(language.text("Stop \(name)", "停止 \(name)"))
+    }
+}
+
+private struct ScriptListRow<Control: View>: View {
+    let name: String
+    let detail: String
+    let hint: String
+    let status: String
+    let statusColor: Color
+    let selected: Bool
+    let select: () -> Void
+    @ViewBuilder let control: () -> Control
+
+    var body: some View {
         HStack(spacing: 12) {
             Button(action: select) {
                 HStack(spacing: 9) {
                     Image(systemName: "terminal")
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(task.name).font(.callout.weight(.semibold)).lineLimit(1)
-                        Text(task.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(name).font(.callout.weight(.semibold)).lineLimit(1)
+                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
@@ -363,28 +470,61 @@ private struct TaskRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(task.command)
+            .help(hint)
             .accessibilityAddTraits(selected ? .isSelected : [])
 
-            Text(run.status.label(in: language))
+            Text(status)
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(run.status.color)
+                .foregroundStyle(statusColor)
                 .fixedSize()
 
-            if run.status.isActive {
-                Button(action: stop) { Label(language.text("Stop", "停止"), systemImage: "stop.fill") }
-                    .disabled(run.status == .stopping)
-                    .accessibilityLabel(language.text("Stop \(task.name)", "停止 \(task.name)"))
-            } else {
-                Button(action: start) { Label(language.text("Start", "启动"), systemImage: "play.fill") }
-                    .accessibilityLabel(language.text("Start \(task.name)", "启动 \(task.name)"))
-            }
+            control()
         }
         .controlSize(.small)
         .padding(.horizontal, 8)
         .background {
             if selected { RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.12)) }
         }
+    }
+}
+
+private struct WindowVisibilityObserver: NSViewRepresentable {
+    @Binding var isVisible: Bool
+
+    func makeNSView(context: Context) -> Observer {
+        Observer()
+    }
+
+    func updateNSView(_ view: Observer, context: Context) {
+        view.onChange = { visible in
+            if isVisible != visible { isVisible = visible }
+        }
+        view.checkVisibility()
+    }
+
+    final class Observer: NSView {
+        var onChange: ((Bool) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+            if let window {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowOcclusionChanged(_:)),
+                                                       name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            }
+            checkVisibility()
+        }
+
+        @objc private func windowOcclusionChanged(_ notification: Notification) { checkVisibility() }
+
+        func checkVisibility() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onChange?(self.window?.isVisible == true && self.window?.occlusionState.contains(.visible) == true)
+            }
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
     }
 }
 
